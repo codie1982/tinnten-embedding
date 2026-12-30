@@ -1631,9 +1631,13 @@ def _assemble_chunk_result(
             all_chunks = doc_chunk_cache.get(doc_id) or []
             # During versioned ingest, old and new chunks briefly coexist.
             # Parent/neighbor context must never stitch two revisions together.
-            active_version = doc_info.get("active_ingest_version") if doc_info else None
-            if active_version:
-                all_chunks = [c for c in all_chunks if c.get("ingest_version") == active_version]
+            # A neighbouring chunk must independently pass the same tenant,
+            # revision and resource filters as the hit (including URL and space).
+            all_chunks = [
+                c for c in all_chunks
+                if c.get("ingest_version") == chunk.get("ingest_version")
+                and _passes_chunk_filters(c, filters)
+            ]
             try:
                 target_idx = next(
                     i for i, c in enumerate(all_chunks) if int(c.get("chunk_index", -1)) == int(chunk_index)
@@ -1795,7 +1799,7 @@ def _maybe_rerank(
     return head_sorted + tail, True
 
 
-def _promote_title_matches(query_text: str | None, results: list[dict]) -> list[dict]:
+def _promote_title_matches(query_text: str | None, results: list[dict], *, chunk_level: bool = False) -> list[dict]:
     """Promote the source page whose own heading/title matches the query.
 
     Large sites repeat recommendation/sidebar links on thousands of pages. A
@@ -1833,6 +1837,13 @@ def _promote_title_matches(query_text: str | None, results: list[dict]) -> list[
         if rank:
             enriched["title_match"] = rank
         ranked.append((rank, float(row.get("score") or 0.0), -position, enriched))
+
+    if chunk_level:
+        # The incoming order already contains RRF/cross-encoder ranking.
+        # Raw scores from different retrieval branches are not comparable.
+        # Stable sort only by title evidence; let the caller pack chunks.
+        ranked.sort(key=lambda item: -item[0])
+        return [item[3] for item in ranked]
 
     ranked.sort(key=lambda item: (-item[0], -item[1], -item[2]))
 
@@ -1898,13 +1909,20 @@ def _chunk_search_response(payload: dict):
     search_plan = resolve_search_engines(company_id)
     engine = search_plan[0][1]()  # birincil motor: sorgu vektörünü de bu üretir
 
+    timings = {"queryEmbedding": 0, "vectorSearch": 0, "indexFallback": 0, "rerank": 0}
+
+    def elapsed(start):
+        return round((time.perf_counter() - start) * 1000, 3)
+
     vector = payload.get("vector")
     raw_text = payload.get("text")
     text_query = raw_text.strip() if isinstance(raw_text, str) and raw_text.strip() else None
     if vector is None:
         if not text_query:
             return jsonify({"error": "Provide either 'text' or 'vector'."}), 400
+        started = time.perf_counter()
         query_vec = engine.encode([text_query], batch_size=1)
+        timings["queryEmbedding"] = elapsed(started)
     else:
         arr = np.array(vector, dtype=np.float32)
         if arr.ndim == 1:
@@ -1924,6 +1942,7 @@ def _chunk_search_response(payload: dict):
         text_query
         and (hybrid_requested if hybrid_requested is not None else HYBRID_SEARCH_ENABLED)
     )
+    chunk_level = payload.get("chunk_level") is True
     n_dense = k * HYBRID_OVERFETCH if do_hybrid else k
     # Filters are evaluated after FAISS returns candidates.  When per-company
     # FAISS is disabled (the current global-index rollout state), asking FAISS
@@ -1946,6 +1965,7 @@ def _chunk_search_response(payload: dict):
     fallback_reason: str | None = None
 
     for plan_index, (scope, make_engine) in enumerate(search_plan):
+        started = time.perf_counter()
         candidate = engine if plan_index == 0 else make_engine()
         try:
             cand_scores, cand_ids = candidate.search(query_vec, n_dense)
@@ -1973,6 +1993,9 @@ def _chunk_search_response(payload: dict):
                 400,
             )
 
+        finally:
+            timings["indexFallback" if plan_index else "vectorSearch"] += elapsed(started)
+
         has_hits = any(int(x) != -1 for x in cand_ids[0])
         if scores is None or has_hits:
             scores, ids, served_scope, engine = cand_scores, cand_ids, scope, candidate
@@ -1989,12 +2012,14 @@ def _chunk_search_response(payload: dict):
             {
                 "results": [],
                 "retrieval_meta": {
+                    "timings_ms": timings,
                     "index_scope": None,
                     "fallback_reason": fallback_reason or "index_missing_or_empty",
                 },
             }
         )
 
+    started = time.perf_counter()
     faiss_ids = [int(i) for i in ids[0] if i != -1]
     chunk_docs = chunk_store.get_chunks_by_faiss_ids(faiss_ids)
     doc_status_map = chunk_store.get_documents_by_ids({c.get("doc_id") for c in chunk_docs.values() if c})
@@ -2010,14 +2035,18 @@ def _chunk_search_response(payload: dict):
         if row is not None:
             dense_results.append(row)
 
+    timings["hydrate"] = elapsed(started)
     if not do_hybrid:
-        dense_results = _promote_title_matches(text_query, dense_results)
+        started = time.perf_counter()
+        dense_results = _promote_title_matches(text_query, dense_results, chunk_level=chunk_level)
+        timings["rerank"] = elapsed(started)
         for row in dense_results:
             row["retrieval"] = "dense"
         return jsonify(
             {
                 "results": _enrich_preview_images(dense_results[:k]),
                 "retrieval_meta": {
+                    "timings_ms": timings,
                     "retrieval": "dense",
                     "hybrid_applied": False,
                     "rerank_requested": False,
@@ -2035,6 +2064,7 @@ def _chunk_search_response(payload: dict):
         )
 
     # Lexical dal — $text sonuçlarını AYNI pipeline'dan geçir (durum + filtre + radius).
+    started = time.perf_counter()
     lexical_docs = chunk_store.text_search_chunks(text_query, filters, limit=n_dense)
     missing_status = {
         c.get("doc_id") for c in lexical_docs if c.get("doc_id") and c.get("doc_id") not in doc_status_map
@@ -2057,15 +2087,19 @@ def _chunk_search_response(payload: dict):
             lexical_results.append(row)
 
     fused = _rrf_fuse(dense_results, lexical_results, k_const=RRF_K_CONSTANT)
+    timings["lexicalFusion"] = elapsed(started)
+    started = time.perf_counter()
     rerank_enabled = payload.get("rerank") is not False
     fused, rerank_applied = _maybe_rerank(text_query, fused, enabled=rerank_enabled)
-    fused = _promote_title_matches(text_query, fused)
+    fused = _promote_title_matches(text_query, fused, chunk_level=chunk_level)
+    timings["rerank"] = elapsed(started)
     for row in fused:
         row["retrieval"] = "hybrid"
     return jsonify(
         {
             "results": _enrich_preview_images(fused[:k]),
             "retrieval_meta": {
+                "timings_ms": timings,
                 "retrieval": "hybrid",
                 "hybrid_applied": True,
                 "rerank_requested": bool(rerank_enabled),

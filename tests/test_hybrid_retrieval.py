@@ -437,3 +437,41 @@ def test_warmup_survives_reranker_load_failure(app_with_mocks, mocker):
     # Patlamamalı:
     app.warmup_embedding_models()
     assert app._startup_warmup_done is True
+
+
+def test_chunk_level_preserves_distinct_hits_and_reranked_order(app_with_mocks):
+    import app
+
+    rows = [
+        {"doc_id": "a", "chunk_id": "a2", "score": 0.12, "rerank_score": 0.9},
+        {"doc_id": "a", "chunk_id": "a1", "score": 0.85, "rerank_score": 0.6},
+        {"doc_id": "b", "chunk_id": "b1", "score": 0.96, "rerank_score": 0.2},
+    ]
+    assert app._promote_title_matches("policy", rows, chunk_level=True) == rows
+    assert len(app._promote_title_matches("policy", rows)) == 2
+
+
+def test_chunk_search_stage_measurements(client, mocker):
+    _mock_hybrid_stores(mocker)
+    response = client.post("/api/v10/content/search", json={
+        "text": "policy", "hybrid": True, "rerank": False, "chunk_level": True,
+    })
+    assert response.status_code == 200
+    meta = response.get_json()["retrieval_meta"]
+    assert meta["rerank_applied"] is False
+    for key in ("queryEmbedding", "vectorSearch", "hydrate", "lexicalFusion", "rerank", "indexFallback"):
+        assert meta["timings_ms"][key] >= 0
+
+
+def test_neighbor_context_cannot_cross_filters_or_revision(app_with_mocks):
+    import app
+
+    row = {"chunk_id": "hit", "chunk_index": 1, "doc_id": "doc", "text": "answer",
+           "ingest_version": "new", "metadata": {"spaceId": "allowed"}}
+    cache = {"doc": [
+        {**row, "chunk_index": 0, "chunk_id": "foreign", "metadata": {"spaceId": "other"}},
+        row,
+        {**row, "chunk_index": 2, "chunk_id": "stale", "ingest_version": "old"},
+    ]}
+    hit = app._assemble_chunk_result(row, 1, 1.0, {"metadata.spaceId": "allowed"}, 2, {}, cache)
+    assert hit["context_chunk_ids"] == ["hit"]
